@@ -359,6 +359,9 @@ pub fn run(
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    if let Some(w) = larp_game::hooks::hooks(&hash).and_then(|h| h.weather) {
+        larp_rp::bind_clock(image.base() + w.globals.clock, image.base() + w.globals.clock_paused_flag);
+    }
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };

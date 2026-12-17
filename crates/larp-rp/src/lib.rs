@@ -10,8 +10,11 @@ use larp_ui::primitives::{Rect, SLOT_CORNER, SLOT_MIDDLE, SLOT_TOP};
 use larp_ui::theme::{Rgba, TypeToken};
 use larp_ui::views::Painter;
 
+mod clock;
 mod menu;
 mod voice;
+
+pub use clock::bind as bind_clock;
 
 const SEND_EVERY: Duration = Duration::from_millis(100);
 const HELLO_EVERY: Duration = Duration::from_secs(2);
@@ -398,6 +401,7 @@ fn receive(text: &str) {
                 system_line(&mut s, format!("Connexion refusée : {rest}"));
             }
         }
+        "TIME" if s.screen == Screen::Playing => clock::apply(rest),
         "STATE" => {
             s.last_heard = Some(now);
             let me = s.me;

@@ -23,6 +23,8 @@ const TOKEN_MAX: usize = 64;
 const RADIO_MAX: usize = 8;
 const VOICE_M: f32 = 30.0;
 const VOICE_MAX: usize = 400;
+const CLOCK_EVERY: Duration = Duration::from_secs(2);
+const CLOCK_SAVE_TICKS: u32 = 30;
 const HELP: &str = "LINE info\t\tCommandes : /me /do /ooc /mp <id> /radio <fréquence> /r /dés";
 
 #[derive(Clone)]
@@ -51,6 +53,9 @@ struct Server {
     name: String,
     tokens: HashMap<String, String>,
     kicked: HashMap<IpAddr, Instant>,
+    clock: f64,
+    clock_at: Instant,
+    game_rate: f64,
 }
 
 fn valid_part(s: &str) -> bool {
@@ -154,9 +159,19 @@ fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
 }
 
-fn stamp() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
-    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+fn civil(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -165,8 +180,20 @@ fn stamp() -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+fn stamp() -> String {
+    let secs = unix_now();
+    let ((y, m, d), rem) = (civil(secs.div_euclid(86400)), secs.rem_euclid(86400));
     format!("{y}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+fn ini(path: &Path, key: &str) -> Option<String> {
+    lines(path)
+        .iter()
+        .find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()))
+        .filter(|v| !v.is_empty())
 }
 
 impl Server {
@@ -384,9 +411,60 @@ impl Server {
                 self.log(&format!("[staff] {who} : annonce {arg}"));
                 self.broadcast(&format!("LINE staff\t[Annonce]\t{arg}"));
             }
+            "heure" => {
+                let parsed = first.split_once(':').and_then(|(h, m)| {
+                    Some((
+                        h.parse::<i64>().ok().filter(|h| (0..24).contains(h))?,
+                        m.parse::<i64>().ok().filter(|m| (0..60).contains(m))?,
+                    ))
+                });
+                let Some((h, m)) = parsed else {
+                    self.reply(by, "Usage : /heure HH:MM");
+                    return true;
+                };
+                self.set_clock(self.game_time().div_euclid(86400) * 86400 + h * 3600 + m * 60);
+                self.log(&format!("[staff] {who} : heure {h:02}:{m:02}"));
+                self.broadcast(&format!("LINE staff\t[Staff]\tHeure réglée sur {h:02}:{m:02}"));
+            }
+            "date" => {
+                let parts: Vec<u32> = first.split('-').filter_map(|p| p.parse().ok()).collect();
+                let valid = matches!(parts[..], [y, m, d] if first.len() == 10 && (1970..=2999).contains(&y) && (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m));
+                if !valid {
+                    self.reply(by, "Usage : /date AAAA-MM-JJ");
+                    return true;
+                }
+                let day = days_from_civil(parts[0].into(), parts[1].into(), parts[2].into());
+                self.set_clock(day * 86400 + self.game_time().rem_euclid(86400));
+                self.log(&format!("[staff] {who} : date {first}"));
+                self.broadcast(&format!("LINE staff\t[Staff]\tDate réglée sur {first}"));
+            }
             _ => return false,
         }
         true
+    }
+
+    fn game_time(&self) -> i64 {
+        (self.clock + self.clock_at.elapsed().as_secs_f64() * self.game_rate) as i64
+    }
+
+    fn set_clock(&mut self, secs: i64) {
+        self.clock = secs as f64;
+        self.clock_at = Instant::now();
+        self.save_clock();
+        self.send_clock();
+    }
+
+    fn save_clock(&self) {
+        let _ = std::fs::write(self.path("horloge.txt"), self.game_time().to_string());
+    }
+
+    fn send_clock(&self) {
+        let message = format!("TIME {}", self.game_time());
+        for (addr, p) in &self.players {
+            if p.character.is_some() {
+                self.send(*addr, &message);
+            }
+        }
     }
 
     fn chars(&self, to: SocketAddr, account: &str) {
@@ -564,7 +642,7 @@ impl Server {
                 println!("{} {} {} {role}", p.id, p.account, p.character.as_deref().unwrap_or("(menu)"));
             }
         } else if !verb.is_empty() && !self.admin(None, &verb, &rest) {
-            println!("Commandes : list, kick <id> [raison], ban <id> [raison], unban <compte|ip>, wl [add|del <compte>], annonce <texte>");
+            println!("Commandes : list, kick <id> [raison], ban <id> [raison], unban <compte|ip>, wl [add|del <compte>], annonce <texte>, heure HH:MM, date AAAA-MM-JJ");
         }
     }
 
@@ -600,11 +678,12 @@ fn main() {
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let name = lines(&dir.join("serveur.ini"))
-        .iter()
-        .find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "name").map(|(_, v)| v.trim().to_string()))
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "Serveur RP".to_string());
+    let name = ini(&dir.join("serveur.ini"), "name").unwrap_or_else(|| "Serveur RP".to_string());
+    let minute_ms = ini(&dir.join("serveur.ini"), "minute_ms").and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 100.0).unwrap_or(2000.0);
+    let clock = std::fs::read_to_string(dir.join("horloge.txt"))
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or_else(|| unix_now().div_euclid(86400) * 86400 + 12 * 3600);
     println!("{name} sur {bind} ({MAX_PLAYERS} joueurs max). Ctrl+C pour arreter.");
     let saved = load(&dir.join("personnages.txt"));
     let tokens = lines(&dir.join("comptes.txt"))
@@ -612,8 +691,19 @@ fn main() {
         .map(|l| (word(l, 0).to_string(), word(l, 1).to_string()))
         .collect();
     println!("{} compte(s) charge(s) depuis {}", saved.len(), dir.display());
-    let mut server =
-        Server { socket, players: HashMap::new(), next_id: 1, saved, dir, name, tokens, kicked: HashMap::new() };
+    let mut server = Server {
+        socket,
+        players: HashMap::new(),
+        next_id: 1,
+        saved,
+        dir,
+        name,
+        tokens,
+        kicked: HashMap::new(),
+        clock: clock as f64,
+        clock_at: Instant::now(),
+        game_rate: 60_000.0 / minute_ms,
+    };
     let (commands, typed) = mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -623,6 +713,7 @@ fn main() {
         }
     });
     let mut last_state = Instant::now();
+    let (mut last_clock, mut clock_ticks) = (Instant::now(), 0u32);
     let mut buf = [0u8; 2048];
     loop {
         while let Ok(line) = typed.try_recv() {
@@ -642,6 +733,14 @@ fn main() {
         if last_state.elapsed() >= STATE_EVERY {
             last_state = Instant::now();
             server.state();
+        }
+        if last_clock.elapsed() >= CLOCK_EVERY {
+            last_clock = Instant::now();
+            server.send_clock();
+            clock_ticks += 1;
+            if clock_ticks % CLOCK_SAVE_TICKS == 0 {
+                server.save_clock();
+            }
         }
     }
 }
