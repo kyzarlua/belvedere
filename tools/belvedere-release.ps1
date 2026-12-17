@@ -8,7 +8,7 @@ $repo = Resolve-Path (Join-Path $PSScriptRoot "..")
 $Universal = Resolve-Path $Universal
 
 Push-Location $repo
-cargo build -q --release -p larp -p rp-server
+cmd /c "cargo build -q --release -p larp -p rp-server 2>nul"
 if ($LASTEXITCODE) { throw "cargo build failed" }
 Pop-Location
 
@@ -34,6 +34,7 @@ Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -Compression
 $sums = Join-Path $dist "SHA256SUMS.txt"
 "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $(Split-Path $zip -Leaf)" | Set-Content $sums -Encoding ascii
 
+$ErrorActionPreference = 'Continue'
 git -C $repo tag $Version
-git -C $repo push origin $Version
+git -C $repo push -q origin $Version
 gh release create $Version $zip $sums --title "Belvedere $Version" --notes $Notes
