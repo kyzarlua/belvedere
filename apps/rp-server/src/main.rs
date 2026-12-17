@@ -21,6 +21,8 @@ const NEAR_M: f32 = 20.0;
 const TOKEN_MIN: usize = 16;
 const TOKEN_MAX: usize = 64;
 const RADIO_MAX: usize = 8;
+const VOICE_M: f32 = 30.0;
+const VOICE_MAX: usize = 400;
 const HELP: &str = "LINE info\t\tCommandes : /me /do /ooc /mp <id> /radio <fréquence> /r /dés";
 
 #[derive(Clone)]
@@ -244,6 +246,20 @@ impl Server {
             "r" if !arg.is_empty() => self.radio(from, &name, &arg),
             _ if self.staff_role(from).is_some() && self.admin(Some(from), &cmd, &arg) => {}
             _ => self.send(from, HELP),
+        }
+    }
+
+    fn voice(&self, from: SocketAddr, frame: &[u8]) {
+        let Some(p) = self.players.get(&from).filter(|p| p.character.is_some() && frame.len() <= VOICE_MAX) else {
+            return;
+        };
+        let mut packet = vec![0xFF, b'V'];
+        packet.extend_from_slice(&p.id.to_le_bytes());
+        packet.extend_from_slice(frame);
+        for (addr, other) in &self.players {
+            if *addr != from && other.character.is_some() && dist2(other.pos, p.pos) <= VOICE_M * VOICE_M {
+                let _ = self.socket.send_to(&packet, addr);
+            }
         }
     }
 
@@ -613,6 +629,7 @@ fn main() {
             server.command(&line);
         }
         match server.socket.recv_from(&mut buf) {
+            Ok((n, from)) if n > 2 && buf[0] == 0xFF && buf[1] == b'V' => server.voice(from, &buf[2..n]),
             Ok((n, from)) => {
                 if let Ok(text) = std::str::from_utf8(&buf[..n]) {
                     server.handle(from, text.trim_end());

@@ -11,6 +11,7 @@ use larp_ui::theme::{Rgba, TypeToken};
 use larp_ui::views::Painter;
 
 mod menu;
+mod voice;
 
 const SEND_EVERY: Duration = Duration::from_millis(100);
 const HELLO_EVERY: Duration = Duration::from_secs(2);
@@ -20,6 +21,7 @@ const CHAT_SHOW_S: f32 = 10.0;
 const NAME_MAX: usize = 24;
 const INPUT_MAX: usize = 120;
 const TAG_RANGE_M: f32 = 150.0;
+const VOICE_M: f32 = 30.0;
 const SLOTS: usize = 3;
 const PART_MAX: usize = 20;
 
@@ -55,6 +57,7 @@ struct Config {
     server: String,
     name: String,
     id: String,
+    voice_key: char,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +72,7 @@ struct View {
 }
 
 struct Remote {
+    id: u32,
     name: String,
     pos: [f32; 3],
 }
@@ -179,12 +183,13 @@ fn config() -> Option<&'static Config> {
 fn load_config() -> Option<Config> {
     let file = std::env::current_exe().ok()?.with_file_name("rp.ini");
     let text = std::fs::read_to_string(file).unwrap_or_default();
-    let (mut server, mut name) = (None, None);
+    let (mut server, mut name, mut voice_key) = (None, None, 'N');
     for line in text.lines() {
         if let Some((key, value)) = line.split_once('=') {
             match key.trim() {
                 "server" => server = Some(value.trim().to_string()),
                 "name" => name = Some(value.trim().to_string()),
+                "voice_key" => voice_key = value.trim().chars().next().filter(char::is_ascii_alphanumeric).unwrap_or('N'),
                 _ => {}
             }
         }
@@ -196,7 +201,7 @@ fn load_config() -> Option<Config> {
         name = Some(v);
     }
     let server = server.filter(|s| !s.is_empty())?;
-    Some(Config { server, name: clean_name(name.as_deref().unwrap_or("")), id: identity() })
+    Some(Config { server, name: clean_name(name.as_deref().unwrap_or("")), id: identity(), voice_key })
 }
 
 fn identity() -> String {
@@ -289,6 +294,7 @@ fn run(config: &'static Config) {
         }
     };
     let _ = socket.set_read_timeout(Some(Duration::from_millis(20)));
+    voice::start(&socket, config.voice_key);
     let mut last_hello: Option<Instant> = None;
     let mut last_pos = Instant::now();
     let mut buf = [0u8; 4096];
@@ -320,6 +326,7 @@ fn run(config: &'static Config) {
             let _ = socket.send(message.as_bytes());
         }
         match socket.recv(&mut buf) {
+            Ok(n) if n > 2 && buf[0] == 0xFF && buf[1] == b'V' => voice::receive(&buf[2..n]),
             Ok(n) => {
                 if let Ok(text) = std::str::from_utf8(&buf[..n]) {
                     receive(text.trim_end());
@@ -402,7 +409,7 @@ fn receive(text: &str) {
                     let name = parts.next()?.to_string();
                     let mut coord = || parts.next()?.parse::<f32>().ok();
                     let pos = [coord()?, coord()?, coord()?];
-                    (Some(id) != me).then_some(Remote { name: format!("[{id}] {name}"), pos })
+                    (Some(id) != me).then_some(Remote { id, name: format!("[{id}] {name}"), pos })
                 })
                 .collect();
         }
@@ -600,7 +607,8 @@ fn tags(p: &mut Painter, remotes: &[Remote], view: &View, w: f32, h: f32, vh: f3
         let r = Rect::new(x - bw * 0.5, y - bh, bw, bh);
         framed(p, r, 0.82 * vh, 0.09 * vh, GLASS);
         let mid = r.y + bh * 0.5;
-        p.rect(Rect::new(r.x + pad, mid - dot_d * 0.5, dot_d, dot_d), ACCENT, dot_d * 0.5);
+        let dot_color = if voice::speaking(remote.id) { RADIO } else { ACCENT };
+        p.rect(Rect::new(r.x + pad, mid - dot_d * 0.5, dot_d, dot_d), dot_color, dot_d * 0.5);
         let base = mid + name_tok.size * 0.36;
         let nx = r.x + pad + dot_d + gap;
         p.text(&remote.name, nx, base, name_tok, WHITE, false);
@@ -619,7 +627,7 @@ fn status(p: &mut Painter, s: &State, w: f32, vh: f32) {
     } else {
         ("…".to_string(), MUTED)
     };
-    let label = "KYZAR RP";
+    let (label, label_color) = if voice::talking() { ("MICRO", RADIO) } else { ("KYZAR RP", ACCENT) };
     let gap = 0.22 * vh;
     let label_w = label.chars().count() as f32 * gap + p.measure(label, label_tok, false);
     let value_w = p.measure(&value, value_tok, true);
@@ -629,7 +637,7 @@ fn status(p: &mut Painter, s: &State, w: f32, vh: f32) {
     let r = Rect::new(w - 2.2 * vh - bw, 3.0 * vh, bw, bh);
     framed(p, r, 0.82 * vh, 0.09 * vh, GLASS);
     let mid = r.y + bh * 0.5;
-    spaced(p, label, r.x + pad, mid + label_tok.size * 0.36, label_tok, ACCENT, gap);
+    spaced(p, label, r.x + pad, mid + label_tok.size * 0.36, label_tok, label_color, gap);
     p.text(&value, r.right() - pad - value_w, mid + value_tok.size * 0.36, value_tok, color, true);
 }
 
