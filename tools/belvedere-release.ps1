@@ -16,21 +16,17 @@ $exclude = @('logs', 'data', 'sauvegardes-backup', 'settings-backup', '.launcher
 $binExclude = @('larp.exe.bak-trace', 'larp.exe.orig', 'rp.ini', 'env.ini')
 
 $dist = Join-Path $repo "dist"
-$stage = Join-Path $dist "Belvedere-$Version"
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force -Confirm:$false }
-New-Item -ItemType Directory -Force $stage | Out-Null
+New-Item -ItemType Directory -Force $dist | Out-Null
 
-Get-ChildItem $Universal -Force | Where-Object { $exclude -notcontains $_.Name } | ForEach-Object {
-    Copy-Item $_.FullName (Join-Path $stage $_.Name) -Recurse -Force
-}
-$binExclude | ForEach-Object { Remove-Item (Join-Path $stage "bin\$_") -Force -ErrorAction SilentlyContinue }
-Copy-Item (Join-Path $repo "target\release\larp.exe") (Join-Path $stage "bin\larp.exe") -Force
-Copy-Item (Join-Path $repo "target\release\rp-server.exe") (Join-Path $stage "rp-server.exe") -Force
-Set-Content (Join-Path $stage "bin\version.json") "{`"version`": `"$Version`"}" -Encoding ascii
+Copy-Item (Join-Path $repo "target\release\larp.exe") (Join-Path $Universal "bin\larp.exe") -Force
+Copy-Item (Join-Path $repo "target\release\rp-server.exe") (Join-Path $Universal "rp-server.exe") -Force
+Set-Content (Join-Path $Universal "bin\version.json") "{`"version`": `"$Version`"}" -Encoding ascii
 
 $zip = Join-Path $dist "Belvedere-$Version-win64.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force -Confirm:$false }
-Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
+$tarExcludes = ($exclude | ForEach-Object { "--exclude=./$_" }) + ($binExclude | ForEach-Object { "--exclude=./bin/$_" })
+tar.exe -a -c -f $zip @tarExcludes -C $Universal .
+if ($LASTEXITCODE) { throw "zip failed" }
 $sums = Join-Path $dist "SHA256SUMS.txt"
 "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $(Split-Path $zip -Leaf)" | Set-Content $sums -Encoding ascii
 
