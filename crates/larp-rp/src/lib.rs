@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -95,6 +95,7 @@ struct Character {
     last: String,
     birth: String,
     sex: char,
+    job: String,
 }
 
 struct Form {
@@ -368,13 +369,13 @@ fn receive(text: &str) {
             s.chars = [None, None, None];
             for entry in rest.split(';') {
                 let fields: Vec<&str> = entry.split('\t').collect();
-                if let [slot, first, last, birth, sex] = fields[..]
+                if let [slot, first, last, birth, sex, ref job @ ..] = fields[..]
                     && let Ok(slot) = slot.parse::<usize>()
                     && slot < SLOTS
                 {
                     let sex = if sex == "f" { 'f' } else { 'm' };
                     s.chars[slot] =
-                        Some(Character { first: first.to_string(), last: last.to_string(), birth: birth.to_string(), sex });
+                        Some(Character { first: first.to_string(), last: last.to_string(), birth: birth.to_string(), sex, job: job.first().map_or(String::new(), |j| j.to_string()) });
                 }
             }
             if s.screen == Screen::Create {
@@ -435,8 +436,16 @@ fn receive(text: &str) {
                     "dice" => (DICE, true),
                     "staff" => (DANGER, false),
                     "say" => (ACCENT, false),
+                    "pub" | "event" => (DICE, false),
+                    "twt" => (MP, false),
                     _ => (MUTED, true),
                 };
+                match kind {
+                    "mp" | "pub" | "twt" | "event" => play_sound("SystemNotification"),
+                    "radio" => play_sound("SystemAsterisk"),
+                    "staff" => play_sound("SystemExclamation"),
+                    _ => {}
+                }
                 let name = (!label.is_empty()).then(|| label.to_string());
                 push_line(&mut s, ChatLine { name, text: text.to_string(), at: now, color, tinted });
             }
@@ -445,6 +454,32 @@ fn receive(text: &str) {
         "LEAVE" => system_line(&mut s, format!("{rest} a quitté la ville")),
         _ => {}
     }
+}
+
+static PAD_HELD: AtomicU32 = AtomicU32::new(0);
+const PAD_KEYS: [(u32, usize); 7] = [(0x2, VK_F2), (0x4, VK_RETURN), (0x8, VK_ESCAPE), (0x40, VK_UP), (0x80, VK_DOWN), (0x100, VK_LEFT), (0x200, VK_RIGHT)];
+
+pub fn pad_buttons(buttons: u32) {
+    let pressed = buttons & !PAD_HELD.swap(buttons, Ordering::Relaxed);
+    if pressed == 0 || !active() || !MENU_OPEN.load(Ordering::Relaxed) {
+        return;
+    }
+    for (bit, vk) in PAD_KEYS {
+        if pressed & bit == 0 {
+            continue;
+        }
+        if !MENU_SHOWN.load(Ordering::Relaxed) {
+            MENU_SHOWN.store(vk == VK_F2, Ordering::Relaxed);
+        } else {
+            menu::key_down(vk, 0);
+        }
+    }
+}
+
+fn play_sound(alias: &str) {
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+    let wide: Vec<u16> = alias.encode_utf16().chain([0]).collect();
+    unsafe { PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC | SND_NODEFAULT) };
 }
 
 pub fn window_message(message: u32, wparam: usize, lparam: isize) -> bool {
@@ -639,7 +674,7 @@ fn status(p: &mut Painter, s: &State, w: f32, vh: f32) {
     } else if s.full {
         ("COMPLET".to_string(), DANGER)
     } else if MENU_OPEN.load(Ordering::Relaxed) {
-        ("F2 : personnage".to_string(), WHITE)
+        ("F2 / View : personnage".to_string(), WHITE)
     } else {
         ("…".to_string(), MUTED)
     };

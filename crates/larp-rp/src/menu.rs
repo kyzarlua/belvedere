@@ -131,7 +131,7 @@ fn born(c: &Character) -> String {
     let mut parts = c.birth.split('-');
     let (y, m, d) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let word = if c.sex == 'f' { "Née" } else { "Né" };
-    format!("{word} le {d}/{m}/{y}")
+    if c.job.is_empty() { format!("{word} le {d}/{m}/{y}") } else { format!("{word} le {d}/{m}/{y} · {}", c.job) }
 }
 
 fn initials(c: &Character) -> String {

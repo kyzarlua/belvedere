@@ -1128,6 +1128,7 @@ impl Hub {
         let keys = perf_key(keys);
         let keys = hdr_shot_key(keys);
         let mut keys = bug_bundle_key(keys);
+        larp_rp::pad_buttons(pads.iter().flatten().fold(0, |b, p| b | p.buttons));
         let blocked = overlay_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input() || larp_rp::takes_input();
         #[cfg(windows)]
         mouse::refresh_overlay_cursor();

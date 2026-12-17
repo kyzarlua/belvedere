@@ -25,7 +25,16 @@ const VOICE_M: f32 = 30.0;
 const VOICE_MAX: usize = 400;
 const CLOCK_EVERY: Duration = Duration::from_secs(2);
 const CLOCK_SAVE_TICKS: u32 = 30;
-const HELP: &str = "LINE info\t\tCommandes : /me /do /ooc /mp <id> /radio <fréquence> /r /dés";
+const PUB_COOLDOWN: Duration = Duration::from_secs(60);
+const PUB_KEEP: usize = 10;
+const EVENT_MAX: usize = 10;
+const JOB_MAX: usize = 40;
+const BIO_MAX: usize = 120;
+const BACKUP_EVERY: Duration = Duration::from_secs(86_400);
+const BACKUP_KEEP: usize = 7;
+const BACKUP_FILES: [&str; 8] =
+    ["personnages.txt", "comptes.txt", "staff.txt", "whitelist.txt", "bans.txt", "horloge.txt", "profils.txt", "evenements.txt"];
+const HELP: &str = "LINE info\t\tCommandes : /me /do /ooc /mp <id> /radio <fréquence> /r /dés /pub /twt /event /metier /bio /profil <id>";
 
 #[derive(Clone)]
 struct Character {
@@ -42,6 +51,7 @@ struct Player {
     pos: [f32; 3],
     seen: Instant,
     radio: Option<String>,
+    pub_at: Option<Instant>,
 }
 
 struct Server {
@@ -56,6 +66,8 @@ struct Server {
     clock: f64,
     clock_at: Instant,
     game_rate: f64,
+    utc_offset: i64,
+    country: Option<String>,
 }
 
 fn valid_part(s: &str) -> bool {
@@ -189,6 +201,16 @@ fn stamp() -> String {
     format!("{y}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+fn parse_when(when: &str) -> Option<i64> {
+    let (date, time) = when.split_once(' ')?;
+    let d: Vec<i64> = date.split('-').filter_map(|p| p.parse().ok()).collect();
+    let (h, m) = time.split_once(':')?;
+    let (h, m) = (h.parse::<i64>().ok().filter(|h| (0..24).contains(h))?, m.parse::<i64>().ok().filter(|m| (0..60).contains(m))?);
+    let [y, mo, day] = d[..] else { return None };
+    (date.len() == 10 && (2000..=2999).contains(&y) && (1..=12).contains(&mo) && day >= 1 && day <= i64::from(days_in_month(y as u32, mo as u32)))
+        .then(|| days_from_civil(y, mo, day) * 86400 + h * 3600 + m * 60)
+}
+
 fn ini(path: &Path, key: &str) -> Option<String> {
     lines(path)
         .iter()
@@ -223,7 +245,7 @@ impl Server {
         match verb {
             "HELLO" => self.hello(from, rest),
             "PING" => self.pong(from),
-            "NEWS" => self.text_file(from, "NEWS", "actualites.txt"),
+            "NEWS" => self.news(from),
             "RULES" => self.text_file(from, "RULES", "regles.txt"),
             "POS" => {
                 let mut parts = rest.split(' ').filter_map(|v| v.parse::<f32>().ok());
@@ -270,10 +292,191 @@ impl Server {
                 self.near(from, &format!("LINE dice\t{name}\tlance un dé {sides} : {}", roll(sides)));
             }
             "radio" => self.tune(from, &arg),
+            "pub" | "twt" if !arg.is_empty() => self.advert(from, &name, &cmd, &arg),
+            "event" | "events" => self.events(Some(from), &arg),
+            "metier" | "métier" => self.set_profile(from, &name, 2, &arg, JOB_MAX),
+            "bio" => self.set_profile(from, &name, 3, &arg, BIO_MAX),
+            "profil" => self.show_profile(from, &arg),
             "r" if !arg.is_empty() => self.radio(from, &name, &arg),
             _ if self.staff_role(from).is_some() && self.admin(Some(from), &cmd, &arg) => {}
             _ => self.send(from, HELP),
         }
+    }
+
+    fn advert(&mut self, from: SocketAddr, name: &str, kind: &str, text: &str) {
+        let Some(player) = self.players.get_mut(&from) else { return };
+        if let Some(left) = player.pub_at.and_then(|t| PUB_COOLDOWN.checked_sub(t.elapsed())) {
+            self.send(from, &format!("LINE info\t\tAttends encore {} s avant une nouvelle annonce", left.as_secs() + 1));
+            return;
+        }
+        player.pub_at = Some(Instant::now());
+        if kind == "pub" {
+            self.broadcast(&format!("LINE pub\t[Pub] {name}\t{text}"));
+            let mut ads = lines(&self.path("annonces.txt"));
+            ads.insert(0, format!("{name}\t{text}"));
+            ads.truncate(PUB_KEEP);
+            write_lines(&self.path("annonces.txt"), &ads);
+        } else {
+            self.broadcast(&format!("LINE twt\t@{}\t{text}", name.replace(' ', "_")));
+        }
+    }
+
+    fn local_now(&self) -> i64 {
+        unix_now() + self.utc_offset * 3600
+    }
+
+    fn upcoming(&self) -> Vec<(i64, String, String)> {
+        let mut list: Vec<(i64, String, String)> = lines(&self.path("evenements.txt"))
+            .iter()
+            .filter_map(|l| {
+                let (when, title) = l.split_once('\t')?;
+                Some((parse_when(when)?, when.to_string(), title.to_string()))
+            })
+            .collect();
+        list.sort();
+        list
+    }
+
+    fn save_events(&self, list: &[(i64, String, String)]) {
+        let out: Vec<String> = list.iter().map(|(_, when, title)| format!("{when}\t{title}")).collect();
+        write_lines(&self.path("evenements.txt"), &out);
+    }
+
+    fn info(&self, by: Option<SocketAddr>, text: &str) {
+        match by {
+            Some(addr) => self.send(addr, &format!("LINE info\t\t{text}")),
+            None => println!("{text}"),
+        }
+    }
+
+    fn events(&mut self, by: Option<SocketAddr>, arg: &str) {
+        let staff = by.is_none_or(|a| self.staff_role(a).is_some());
+        let mut list = self.upcoming();
+        match word(arg, 0) {
+            "add" if staff => {
+                let when = format!("{} {}", word(arg, 1), word(arg, 2));
+                let title: String = after_words(arg, 3).chars().filter(|c| !c.is_control()).take(CHAT_MAX).collect();
+                if parse_when(&when).is_none_or(|t| t <= self.local_now()) || title.is_empty() || list.len() >= EVENT_MAX {
+                    self.info(by, "Usage : /event add AAAA-MM-JJ HH:MM titre (date future, 10 max)");
+                    return;
+                }
+                self.log(&format!("[staff] événement {when} {title}"));
+                self.broadcast(&format!("LINE event\t[Événement]\t{title} : le {when}"));
+                list.push((0, when, title));
+                self.save_events(&list);
+            }
+            "del" if staff => {
+                let Some(n) = word(arg, 1).parse::<usize>().ok().filter(|n| (1..=list.len()).contains(n)) else {
+                    self.info(by, "Usage : /event del <numéro>");
+                    return;
+                };
+                let (_, when, title) = list.remove(n - 1);
+                self.info(by, &format!("Événement supprimé : {when} {title}"));
+                self.save_events(&list);
+            }
+            _ if list.is_empty() => self.info(by, "Aucun événement prévu"),
+            _ => {
+                for (i, (_, when, title)) in list.iter().enumerate() {
+                    self.info(by, &format!("{}. {when} : {title}", i + 1));
+                }
+            }
+        }
+    }
+
+    fn start_events(&self) {
+        let now = self.local_now();
+        let (started, left): (Vec<_>, Vec<_>) = self.upcoming().into_iter().partition(|(t, ..)| *t <= now);
+        if started.is_empty() {
+            return;
+        }
+        for (_, _, title) in &started {
+            self.broadcast(&format!("LINE event\t[Événement]\t{title} commence maintenant !"));
+        }
+        self.save_events(&left);
+    }
+
+    fn profile(&self, account: &str, name: &str) -> Option<Vec<String>> {
+        lines(&self.path("profils.txt"))
+            .into_iter()
+            .map(|l| l.split('\t').map(str::to_string).collect::<Vec<_>>())
+            .find(|f| f.len() >= 2 && f[0] == account && f[1] == name)
+            .map(|mut f| {
+                f.resize(4, String::new());
+                f
+            })
+    }
+
+    fn set_profile(&mut self, from: SocketAddr, name: &str, field: usize, text: &str, max: usize) {
+        let Some(account) = self.players.get(&from).map(|p| p.account.clone()) else { return };
+        let text: String = text.chars().filter(|c| !c.is_control()).take(max).collect();
+        let mut all: Vec<String> = lines(&self.path("profils.txt"))
+            .into_iter()
+            .filter(|l| !(word(l, 0) == account && l.split('\t').nth(1) == Some(name)))
+            .collect();
+        let mut entry = self.profile(&account, name).unwrap_or_else(|| vec![account.clone(), name.to_string(), String::new(), String::new()]);
+        entry[field] = text;
+        all.push(entry.join("\t"));
+        write_lines(&self.path("profils.txt"), &all);
+        let label = if field == 2 { "Métier" } else { "Bio" };
+        let shown = if entry[field].is_empty() { "effacé(e)" } else { entry[field].as_str() };
+        self.send(from, &format!("LINE info\t\t{label} : {shown}"));
+    }
+
+    fn show_profile(&self, from: SocketAddr, arg: &str) {
+        let target = word(arg, 0)
+            .parse::<u32>()
+            .ok()
+            .and_then(|id| self.players.values().find(|p| p.id == id && p.character.is_some()));
+        let Some(p) = target else {
+            self.send(from, "LINE info\t\tUsage : /profil <id>");
+            return;
+        };
+        let name = p.character.clone().unwrap_or_default();
+        let f = self.profile(&p.account, &name).unwrap_or_else(|| vec![String::new(); 4]);
+        let job = if f[2].is_empty() { "non renseigné" } else { &f[2] };
+        let bio = if f[3].is_empty() { "aucune" } else { &f[3] };
+        self.send(from, &format!("LINE info\t{name}\tMétier : {job} · Bio : {bio}"));
+    }
+
+    fn backup(&self) {
+        let root = self.path("sauvegardes");
+        let dir = root.join(&stamp()[..10]);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        for file in BACKUP_FILES {
+            if self.path(file).exists() {
+                let _ = std::fs::copy(self.path(file), dir.join(file));
+            }
+        }
+        let mut days: Vec<PathBuf> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        days.sort();
+        while days.len() > BACKUP_KEEP {
+            let _ = std::fs::remove_dir_all(days.remove(0));
+        }
+    }
+
+    fn news(&self, from: SocketAddr) {
+        let mut text = String::new();
+        for (_, when, title) in self.upcoming() {
+            text.push_str(&format!("Événement · {when}\n{title}\n\n"));
+        }
+        for ad in lines(&self.path("annonces.txt")) {
+            if let Some((name, ad)) = ad.split_once('\t') {
+                text.push_str(&format!("Petite annonce · {name}\n{ad}\n\n"));
+            }
+        }
+        text.push_str(&std::fs::read_to_string(self.path("actualites.txt")).unwrap_or_default());
+        let mut end = text.len().min(NEWS_MAX);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.send(from, &format!("NEWS\n{}", &text[..end]));
     }
 
     fn voice(&self, from: SocketAddr, frame: &[u8]) {
@@ -438,6 +641,7 @@ impl Server {
                 self.log(&format!("[staff] {who} : date {first}"));
                 self.broadcast(&format!("LINE staff\t[Staff]\tDate réglée sur {first}"));
             }
+            "event" => self.events(by, arg),
             _ => return false,
         }
         true
@@ -473,7 +677,11 @@ impl Server {
             .get(account)
             .into_iter()
             .flat_map(|slots| slots.iter().enumerate())
-            .filter_map(|(i, c)| c.as_ref().map(|c| format!("{i}\t{}\t{}\t{}\t{}", c.first, c.last, c.birth, c.sex)))
+            .filter_map(|(i, c)| {
+                let c = c.as_ref()?;
+                let job = self.profile(account, &format!("{} {}", c.first, c.last)).map(|f| f[2].clone()).unwrap_or_default();
+                Some(format!("{i}\t{}\t{}\t{}\t{}\t{job}", c.first, c.last, c.birth, c.sex))
+            })
             .collect();
         self.send(to, &format!("CHARS {}", list.join(";")));
     }
@@ -545,6 +753,9 @@ impl Server {
             player.character = Some(name.clone());
         }
         self.send(from, &format!("PLAYING {name}"));
+        if let Some((_, when, title)) = self.upcoming().into_iter().next() {
+            self.send(from, &format!("LINE event\t[Événement]\tProchain : {title}, le {when}"));
+        }
     }
 
     fn refused(&self, account: &str, token: &str, ip: IpAddr) -> Option<String> {
@@ -603,7 +814,7 @@ impl Server {
         self.send(from, &format!("WELCOME {id} {MAX_PLAYERS}"));
         self.chars(from, &account);
         self.players
-            .insert(from, Player { id, account, character: None, pos: [0.0; 3], seen: Instant::now(), radio: None });
+            .insert(from, Player { id, account, character: None, pos: [0.0; 3], seen: Instant::now(), radio: None, pub_at: None });
     }
 
     fn leave(&mut self, from: SocketAddr) {
@@ -617,6 +828,9 @@ impl Server {
 
     fn pong(&self, from: SocketAddr) {
         let mut reply = format!("PONG {} {MAX_PLAYERS} {}", self.players.len(), self.name);
+        if let Some(country) = &self.country {
+            reply.push_str(&format!("\npays\t{country}"));
+        }
         for player in self.players.values() {
             let name = player.character.clone().unwrap_or_else(|| format!("{} (menu)", player.account));
             reply.push_str(&format!("\n{}\t{name}", player.id));
@@ -642,7 +856,7 @@ impl Server {
                 println!("{} {} {} {role}", p.id, p.account, p.character.as_deref().unwrap_or("(menu)"));
             }
         } else if !verb.is_empty() && !self.admin(None, &verb, &rest) {
-            println!("Commandes : list, kick <id> [raison], ban <id> [raison], unban <compte|ip>, wl [add|del <compte>], annonce <texte>, heure HH:MM, date AAAA-MM-JJ");
+            println!("Commandes : list, kick <id> [raison], ban <id> [raison], unban <compte|ip>, wl [add|del <compte>], annonce <texte>, heure HH:MM, date AAAA-MM-JJ, event [add AAAA-MM-JJ HH:MM titre | del <n>]");
         }
     }
 
@@ -680,6 +894,8 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("."));
     let name = ini(&dir.join("serveur.ini"), "name").unwrap_or_else(|| "Serveur RP".to_string());
     let minute_ms = ini(&dir.join("serveur.ini"), "minute_ms").and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 100.0).unwrap_or(2000.0);
+    let utc_offset = ini(&dir.join("serveur.ini"), "utc_offset").and_then(|v| v.parse::<i64>().ok()).filter(|v| (-12..=14).contains(v)).unwrap_or(1);
+    let country = ini(&dir.join("serveur.ini"), "country").map(|c| c.to_uppercase()).filter(|c| c.len() == 2 && c.chars().all(|c| c.is_ascii_alphabetic()));
     let clock = std::fs::read_to_string(dir.join("horloge.txt"))
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())
@@ -703,7 +919,10 @@ fn main() {
         clock: clock as f64,
         clock_at: Instant::now(),
         game_rate: 60_000.0 / minute_ms,
+        utc_offset,
+        country,
     };
+    server.backup();
     let (commands, typed) = mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -713,7 +932,7 @@ fn main() {
         }
     });
     let mut last_state = Instant::now();
-    let (mut last_clock, mut clock_ticks) = (Instant::now(), 0u32);
+    let (mut last_clock, mut clock_ticks, mut last_backup) = (Instant::now(), 0u32, Instant::now());
     let mut buf = [0u8; 2048];
     loop {
         while let Ok(line) = typed.try_recv() {
@@ -738,8 +957,13 @@ fn main() {
             last_clock = Instant::now();
             server.send_clock();
             clock_ticks += 1;
+            server.start_events();
             if clock_ticks % CLOCK_SAVE_TICKS == 0 {
                 server.save_clock();
+            }
+            if last_backup.elapsed() >= BACKUP_EVERY {
+                last_backup = Instant::now();
+                server.backup();
             }
         }
     }
