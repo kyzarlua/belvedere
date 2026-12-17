@@ -1,0 +1,15 @@
+BELVEDERE RP
+============
+
+1. Double-clique sur Belvedere.exe
+2. Au premier lancement, choisis le dossier de ton jeu.
+3. Clique sur JOUER EN SOLO, ou va dans Serveurs pour rejoindre un serveur RP.
+
+Héberger pour tes amis : onglet "Mon serveur", bouton "Démarrer",
+puis envoie l'adresse affichée à tes amis.
+
+Ne sors pas Belvedere.exe de ce dossier : il a besoin des dossiers bin\ et launcher\ à côté de lui.
+Crée plutôt un raccourci (clic droit > Envoyer vers > Bureau).
+
+Le jeu n'est pas fourni : il te faut ta propre copie.
+Licences : dossier licences\

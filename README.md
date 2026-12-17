@@ -1,3 +1,11 @@
+# Belvedere RP
+
+**Pour jouer :** va dans [Releases](../../releases/latest), télécharge `Belvedere-vX.Y.Z-win64.zip` (pas « Source code »), extrais-le et lance `Belvedere\Belvedere.exe`.
+
+Ce dépôt contient le code source (pour les développeurs). Le programme prêt à lancer se trouve uniquement dans les Releases.
+
+---
+
 # larp
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
