@@ -215,7 +215,6 @@ pub(super) fn select(p: &mut Painter, s: &State, w: f32, h: f32, vh: f32) {
     shade(p, h - 38.0 * vh, w, 38.0 * vh, 0, 205);
 
     let x = 5.0 * vh;
-    spaced(p, "KYZAR RP", x, 5.6 * vh, token(1.05 * vh, true), ACCENT, 0.22 * vh);
     p.text("Choisis ton personnage", x, 9.4 * vh, token(2.6 * vh, true), WHITE, false);
     let count = s.chars.iter().flatten().count();
     let plural = if count > 1 { "s" } else { "" };
@@ -316,13 +315,12 @@ pub(super) fn create(p: &mut Painter, s: &State, w: f32, h: f32, vh: f32) {
     let form = &s.form;
 
     let x = 3.0 * vh;
-    p.text("KYZAR RP", x, 5.6 * vh, token(2.3 * vh, true), WHITE, false);
-    spaced(p, "CRÉATION DE PERSONNAGE", x, 7.6 * vh, token(1.0 * vh, true), ACCENT, 0.2 * vh);
+    p.text("Création de personnage", x, 12.4 * vh, token(2.3 * vh, true), WHITE, false);
 
     let dw = 36.0 * vh;
     let field_h = 7.4 * vh;
     let dh = 10.0 * vh + field_h * 4.0;
-    let dock = Rect::new(x, 10.0 * vh, dw, dh);
+    let dock = Rect::new(x, 14.4 * vh, dw, dh);
     p.rect(Rect::new(dock.x, dock.y + 0.8 * vh, dw, dh), BLACK.with_alpha(70), 1.2 * vh);
     bordered(p, dock, 1.2 * vh, 0.1 * vh, LINE, PANEL);
     let ix = dock.x + 1.8 * vh;

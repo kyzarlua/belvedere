@@ -235,7 +235,11 @@ pub fn chat_open() -> bool {
 }
 
 pub fn takes_input() -> bool {
-    chat_open() || MENU_OPEN.load(Ordering::Relaxed)
+    chat_open() || menu_open()
+}
+
+fn menu_open() -> bool {
+    MENU_OPEN.load(Ordering::Relaxed) && clock::in_world()
 }
 
 fn set_screen(s: &mut State, screen: Screen) {
@@ -446,7 +450,7 @@ pub fn window_message(message: u32, wparam: usize, lparam: isize) -> bool {
         return false;
     }
     let keyboard = (WM_KEYDOWN..=WM_DEADCHAR).contains(&message);
-    if MENU_OPEN.load(Ordering::Relaxed) {
+    if menu_open() {
         if message == WM_KEYDOWN {
             menu::key_down(wparam, lparam);
         }
@@ -579,9 +583,9 @@ pub fn paint(p: &mut Painter) {
     let (w, h) = (p.full_w(), p.full_h());
     let vh = h / 100.0;
     match s.screen {
-        Screen::Select => return menu::select(p, &s, w, h, vh),
-        Screen::Create => return menu::create(p, &s, w, h, vh),
-        Screen::Connecting | Screen::Playing => {}
+        Screen::Select if menu_open() => return menu::select(p, &s, w, h, vh),
+        Screen::Create if menu_open() => return menu::create(p, &s, w, h, vh),
+        _ => {}
     }
     if let Some(view) = s.view {
         tags(p, &s.remotes, &view, w, h, vh);
