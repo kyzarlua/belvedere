@@ -1,11 +1,14 @@
 use std::collections::HashMap;
-use std::io::{BufRead, ErrorKind};
+use std::collections::hash_map::RandomState;
+use std::fs::OpenOptions;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufRead, ErrorKind, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_PLAYERS: usize = 4;
+const MAX_PLAYERS: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const STATE_EVERY: Duration = Duration::from_millis(100);
 const NAME_MAX: usize = 24;
@@ -14,6 +17,11 @@ const SLOTS: usize = 3;
 const PART_MAX: usize = 20;
 const KICK_BAN: Duration = Duration::from_secs(300);
 const NEWS_MAX: usize = 1400;
+const NEAR_M: f32 = 20.0;
+const TOKEN_MIN: usize = 16;
+const TOKEN_MAX: usize = 64;
+const RADIO_MAX: usize = 8;
+const HELP: &str = "LINE info\t\tCommandes : /me /do /ooc /mp <id> /radio <fréquence> /r /dés";
 
 #[derive(Clone)]
 struct Character {
@@ -29,6 +37,7 @@ struct Player {
     character: Option<String>,
     pos: [f32; 3],
     seen: Instant,
+    radio: Option<String>,
 }
 
 struct Server {
@@ -36,8 +45,9 @@ struct Server {
     players: HashMap<SocketAddr, Player>,
     next_id: u32,
     saved: HashMap<String, [Option<Character>; SLOTS]>,
-    file: PathBuf,
-    news: PathBuf,
+    dir: PathBuf,
+    name: String,
+    tokens: HashMap<String, String>,
     kicked: HashMap<IpAddr, Instant>,
 }
 
@@ -79,7 +89,7 @@ fn parse_character(fields: &[&str]) -> Option<Character> {
     })
 }
 
-fn load(file: &PathBuf) -> HashMap<String, [Option<Character>; SLOTS]> {
+fn load(file: &Path) -> HashMap<String, [Option<Character>; SLOTS]> {
     let mut saved: HashMap<String, [Option<Character>; SLOTS]> = HashMap::new();
     for line in std::fs::read_to_string(file).unwrap_or_default().lines() {
         let fields: Vec<&str> = line.split('\t').collect();
@@ -105,7 +115,63 @@ fn clean_name(raw: &str) -> String {
     if name.is_empty() { "Joueur".to_string() } else { name }
 }
 
+fn lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+fn write_lines(path: &Path, lines: &[String]) {
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    if let Err(e) = std::fs::write(path, text) {
+        eprintln!("écriture impossible ({}) : {e}", path.display());
+    }
+}
+
+fn word(line: &str, n: usize) -> &str {
+    line.split_whitespace().nth(n).unwrap_or("")
+}
+
+fn after_words(line: &str, n: usize) -> &str {
+    let mut rest = line.trim_start();
+    for _ in 0..n {
+        rest = rest.split_once(char::is_whitespace).map_or("", |(_, r)| r.trim_start());
+    }
+    rest
+}
+
+fn roll(sides: u64) -> u64 {
+    RandomState::new().build_hasher().finish() % sides + 1
+}
+
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+fn stamp() -> String {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
 impl Server {
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
     fn send(&self, to: SocketAddr, message: &str) {
         let _ = self.socket.send_to(message.as_bytes(), to);
     }
@@ -116,12 +182,20 @@ impl Server {
         }
     }
 
+    fn log(&self, text: &str) {
+        println!("{text}");
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(self.path("serveur.log")) {
+            let _ = writeln!(f, "[{} UTC] {text}", stamp());
+        }
+    }
+
     fn handle(&mut self, from: SocketAddr, text: &str) {
         let (verb, rest) = text.split_once(' ').unwrap_or((text, ""));
         match verb {
             "HELLO" => self.hello(from, rest),
             "PING" => self.pong(from),
-            "NEWS" => self.news(from),
+            "NEWS" => self.text_file(from, "NEWS", "actualites.txt"),
+            "RULES" => self.text_file(from, "RULES", "regles.txt"),
             "POS" => {
                 let mut parts = rest.split(' ').filter_map(|v| v.parse::<f32>().ok());
                 if let (Some(player), Some(x), Some(y), Some(z)) =
@@ -134,23 +208,169 @@ impl Server {
                     player.seen = Instant::now();
                 }
             }
-            "CHAT" => {
-                let Some(player) = self.players.get_mut(&from) else { return };
-                player.seen = Instant::now();
-                let message: String = rest.trim().chars().filter(|c| !c.is_control()).take(CHAT_MAX).collect();
-                let Some(name) = player.character.clone() else { return };
-                if message.is_empty() {
-                    return;
-                }
-                println!("[chat] {name}: {message}");
-                self.broadcast(&format!("CHAT {name}\t{message}"));
-            }
+            "CHAT" => self.chat(from, rest),
             "CREATE" => self.create(from, rest),
             "DELETE" => self.delete(from, rest),
             "PLAY" => self.play(from, rest),
             "BYE" => self.leave(from),
             _ => {}
         }
+    }
+
+    fn chat(&mut self, from: SocketAddr, rest: &str) {
+        let Some(player) = self.players.get_mut(&from) else { return };
+        player.seen = Instant::now();
+        let Some(name) = player.character.clone() else { return };
+        let message: String = rest.trim().chars().filter(|c| !c.is_control()).take(CHAT_MAX).collect();
+        if message.is_empty() {
+            return;
+        }
+        self.log(&format!("[chat] {name}: {message}"));
+        let (cmd, arg) = match message.strip_prefix('/') {
+            Some(m) => (word(m, 0).to_lowercase(), after_words(m, 1).to_string()),
+            None => (String::new(), message.clone()),
+        };
+        match cmd.as_str() {
+            "" => self.near(from, &format!("LINE say\t{name}\t{arg}")),
+            "me" if !arg.is_empty() => self.near(from, &format!("LINE me\t* {name}\t{arg}")),
+            "do" if !arg.is_empty() => self.near(from, &format!("LINE do\t*\t{arg} (( {name} ))")),
+            "ooc" | "hrp" if !arg.is_empty() => self.broadcast(&format!("LINE ooc\t[HRP] {name}\t{arg}")),
+            "mp" => self.private(from, &name, &arg),
+            "des" | "dés" | "de" | "dé" => {
+                let sides = arg.parse::<u64>().ok().filter(|n| (2..=100).contains(n)).unwrap_or(6);
+                self.near(from, &format!("LINE dice\t{name}\tlance un dé {sides} : {}", roll(sides)));
+            }
+            "radio" => self.tune(from, &arg),
+            "r" if !arg.is_empty() => self.radio(from, &name, &arg),
+            _ if self.staff_role(from).is_some() && self.admin(Some(from), &cmd, &arg) => {}
+            _ => self.send(from, HELP),
+        }
+    }
+
+    fn near(&self, from: SocketAddr, message: &str) {
+        let Some(origin) = self.players.get(&from).map(|p| p.pos) else { return };
+        for (addr, p) in &self.players {
+            if p.character.is_some() && dist2(p.pos, origin) <= NEAR_M * NEAR_M {
+                self.send(*addr, message);
+            }
+        }
+    }
+
+    fn private(&self, from: SocketAddr, name: &str, arg: &str) {
+        let text = after_words(arg, 1);
+        let target = word(arg, 0)
+            .parse::<u32>()
+            .ok()
+            .and_then(|id| self.players.iter().find(|(_, p)| p.id == id && p.character.is_some()));
+        let Some((addr, p)) = target.filter(|_| !text.is_empty()) else {
+            self.send(from, "LINE info\t\tUsage : /mp <id> <message>");
+            return;
+        };
+        let to = p.character.clone().unwrap_or_default();
+        self.send(*addr, &format!("LINE mp\t[MP] {name} → toi\t{text}"));
+        self.send(from, &format!("LINE mp\t[MP] toi → {to}\t{text}"));
+    }
+
+    fn tune(&mut self, from: SocketAddr, arg: &str) {
+        let freq: String = arg.chars().filter(|c| c.is_ascii_digit() || *c == '.').take(RADIO_MAX).collect();
+        let Some(p) = self.players.get_mut(&from) else { return };
+        p.radio = (!freq.is_empty()).then(|| freq.clone());
+        let text = if freq.is_empty() { "Radio éteinte".to_string() } else { format!("Radio réglée sur {freq}") };
+        self.send(from, &format!("LINE radio\t[Radio]\t{text}"));
+    }
+
+    fn radio(&self, from: SocketAddr, name: &str, text: &str) {
+        let Some(freq) = self.players.get(&from).and_then(|p| p.radio.clone()) else {
+            self.send(from, "LINE info\t\tAllume ta radio : /radio <fréquence>");
+            return;
+        };
+        for (addr, p) in &self.players {
+            if p.radio.as_ref() == Some(&freq) {
+                self.send(*addr, &format!("LINE radio\t[{freq}] {name}\t{text}"));
+            }
+        }
+    }
+
+    fn role(&self, account: &str) -> Option<String> {
+        lines(&self.path("staff.txt")).into_iter().find(|l| word(l, 0) == account).map(|l| word(&l, 1).to_string())
+    }
+
+    fn staff_role(&self, from: SocketAddr) -> Option<String> {
+        self.players.get(&from).and_then(|p| self.role(&p.account))
+    }
+
+    fn reply(&self, by: Option<SocketAddr>, text: &str) {
+        match by {
+            Some(addr) => self.send(addr, &format!("LINE staff\t[Staff]\t{text}")),
+            None => println!("{text}"),
+        }
+    }
+
+    fn admin(&mut self, by: Option<SocketAddr>, cmd: &str, arg: &str) -> bool {
+        let who = by.and_then(|a| self.players.get(&a)).map_or("console".to_string(), |p| p.account.clone());
+        let (first, tail) = (word(arg, 0).to_string(), after_words(arg, 1).to_string());
+        match cmd {
+            "kick" | "ban" => {
+                let target = first
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(|id| self.players.iter().find(|(_, p)| p.id == id))
+                    .map(|(a, p)| (*a, p.account.clone()));
+                let Some((addr, account)) = target else {
+                    self.reply(by, &format!("Usage : /{cmd} <id> [raison]"));
+                    return true;
+                };
+                let reason = if tail.is_empty() { "aucune raison".to_string() } else { tail };
+                if cmd == "ban" {
+                    let mut bans = lines(&self.path("bans.txt"));
+                    bans.push(format!("{account}\t{}\t{reason}", addr.ip()));
+                    write_lines(&self.path("bans.txt"), &bans);
+                    self.send(addr, &format!("DENIED Banni : {reason}"));
+                } else {
+                    self.kicked.insert(addr.ip(), Instant::now());
+                    self.send(addr, "KICKED");
+                }
+                let done = if cmd == "ban" { "banni" } else { "expulsé" };
+                self.log(&format!("[staff] {who} : {account} {done} ({reason})"));
+                self.broadcast(&format!("LINE staff\t[Staff]\t{account} a été {done} ({reason})"));
+                self.leave(addr);
+            }
+            "unban" => {
+                let mut bans = lines(&self.path("bans.txt"));
+                let before = bans.len();
+                bans.retain(|l| word(l, 0) != first && word(l, 1) != first);
+                write_lines(&self.path("bans.txt"), &bans);
+                self.log(&format!("[staff] {who} : unban {first}"));
+                self.reply(by, &format!("{} ban(s) retiré(s) pour {first}", before - bans.len()));
+            }
+            "wl" => {
+                let mut list = lines(&self.path("whitelist.txt"));
+                let account = clean_name(&tail);
+                match first.as_str() {
+                    "add" if !tail.is_empty() => {
+                        if !list.iter().any(|l| word(l, 0) == account) {
+                            list.push(account.clone());
+                        }
+                    }
+                    "del" if !tail.is_empty() => list.retain(|l| word(l, 0) != account),
+                    _ => {
+                        self.reply(by, &format!("Whitelist ({}) : {}", list.len(), list.join(", ")));
+                        return true;
+                    }
+                }
+                write_lines(&self.path("whitelist.txt"), &list);
+                self.log(&format!("[staff] {who} : wl {first} {account}"));
+                self.reply(by, &format!("Whitelist : {first} {account} ({} compte(s))", list.len()));
+            }
+            "annonce" if !arg.is_empty() => {
+                let old = std::fs::read_to_string(self.path("actualites.txt")).unwrap_or_default();
+                let _ = std::fs::write(self.path("actualites.txt"), format!("{} | Annonce du staff\n{arg}\n\n{old}", &stamp()[..10]));
+                self.log(&format!("[staff] {who} : annonce {arg}"));
+                self.broadcast(&format!("LINE staff\t[Annonce]\t{arg}"));
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn chars(&self, to: SocketAddr, account: &str) {
@@ -173,8 +393,8 @@ impl Server {
                 }
             }
         }
-        if let Err(e) = std::fs::write(&self.file, out) {
-            eprintln!("sauvegarde impossible ({}) : {e}", self.file.display());
+        if let Err(e) = std::fs::write(self.path("personnages.txt"), out) {
+            eprintln!("sauvegarde impossible : {e}");
         }
     }
 
@@ -197,8 +417,9 @@ impl Server {
             self.send(from, "ERR Emplacement déjà utilisé");
             return;
         }
-        println!("* {account} crée {} {}", character.first, character.last);
+        let line = format!("* {account} crée {} {}", character.first, character.last);
         slots[slot] = Some(character);
+        self.log(&line);
         self.save();
         self.chars(from, &account);
     }
@@ -207,7 +428,7 @@ impl Server {
         let Some(account) = self.in_menu(from) else { return };
         let Ok(slot) = rest.parse::<usize>() else { return };
         if let Some(c) = self.saved.get_mut(&account).and_then(|s| s.get_mut(slot)).and_then(Option::take) {
-            println!("* {account} supprime {} {}", c.first, c.last);
+            self.log(&format!("* {account} supprime {} {}", c.first, c.last));
             self.save();
         }
         self.chars(from, &account);
@@ -225,18 +446,39 @@ impl Server {
         };
         let name = format!("{} {}", c.first, c.last);
         self.broadcast(&format!("JOIN {name}"));
-        println!("> {account} joue {name}");
+        self.log(&format!("> {account} joue {name}"));
         if let Some(player) = self.players.get_mut(&from) {
             player.character = Some(name.clone());
         }
         self.send(from, &format!("PLAYING {name}"));
     }
 
-    fn hello(&mut self, from: SocketAddr, raw_name: &str) {
+    fn refused(&self, account: &str, token: &str, ip: IpAddr) -> Option<String> {
+        let ip = ip.to_string();
+        if let Some(ban) = lines(&self.path("bans.txt")).into_iter().find(|l| word(l, 0) == account || word(l, 1) == ip) {
+            return Some(format!("Banni : {}", after_words(&ban, 2)));
+        }
+        let whitelist = lines(&self.path("whitelist.txt"));
+        if !whitelist.is_empty() && !whitelist.iter().any(|l| word(l, 0) == account) {
+            return Some("Tu n'es pas sur la whitelist de ce serveur".to_string());
+        }
+        if token.len() < TOKEN_MIN {
+            return Some("Client trop ancien, mets Belvedere à jour".to_string());
+        }
+        if self.tokens.get(account).is_some_and(|t| t != token) {
+            return Some("Ce nom est déjà pris par un autre joueur".to_string());
+        }
+        if self.players.values().any(|p| p.account == account) {
+            return Some("Ce compte est déjà connecté".to_string());
+        }
+        None
+    }
+
+    fn hello(&mut self, from: SocketAddr, rest: &str) {
         if let Some(player) = self.players.get_mut(&from) {
             player.seen = Instant::now();
             let (id, account) = (player.id, player.account.clone());
-            self.send(from, &format!("WELCOME {id}"));
+            self.send(from, &format!("WELCOME {id} {MAX_PLAYERS}"));
             self.chars(from, &account);
             return;
         }
@@ -244,22 +486,35 @@ impl Server {
             self.send(from, "KICKED");
             return;
         }
+        let (raw_name, token) = rest.split_once('\t').unwrap_or((rest, ""));
+        let account = clean_name(raw_name);
+        let token: String = token.chars().filter(char::is_ascii_alphanumeric).take(TOKEN_MAX).collect();
+        if let Some(reason) = self.refused(&account, &token, from.ip()) {
+            self.send(from, &format!("DENIED {reason}"));
+            return;
+        }
         if self.players.len() >= MAX_PLAYERS {
             self.send(from, "FULL");
             return;
         }
-        let account = clean_name(raw_name);
+        if !self.tokens.contains_key(&account) {
+            self.tokens.insert(account.clone(), token);
+            let list: Vec<String> = self.tokens.iter().map(|(a, t)| format!("{a}\t{t}")).collect();
+            write_lines(&self.path("comptes.txt"), &list);
+        }
         let id = self.next_id;
         self.next_id += 1;
-        println!("+ {account} ({from}) id {id}, {}/{MAX_PLAYERS}", self.players.len() + 1);
-        self.send(from, &format!("WELCOME {id}"));
+        let role = self.role(&account).map(|r| format!(" [{r}]")).unwrap_or_default();
+        self.log(&format!("+ {account}{role} ({from}) id {id}, {}/{MAX_PLAYERS}", self.players.len() + 1));
+        self.send(from, &format!("WELCOME {id} {MAX_PLAYERS}"));
         self.chars(from, &account);
-        self.players.insert(from, Player { id, account, character: None, pos: [0.0; 3], seen: Instant::now() });
+        self.players
+            .insert(from, Player { id, account, character: None, pos: [0.0; 3], seen: Instant::now(), radio: None });
     }
 
     fn leave(&mut self, from: SocketAddr) {
         if let Some(player) = self.players.remove(&from) {
-            println!("- {} ({from}), {}/{MAX_PLAYERS}", player.account, self.players.len());
+            self.log(&format!("- {} ({from}), {}/{MAX_PLAYERS}", player.account, self.players.len()));
             if let Some(name) = player.character {
                 self.broadcast(&format!("LEAVE {name}"));
             }
@@ -267,7 +522,7 @@ impl Server {
     }
 
     fn pong(&self, from: SocketAddr) {
-        let mut reply = format!("PONG {} {MAX_PLAYERS}", self.players.len());
+        let mut reply = format!("PONG {} {MAX_PLAYERS} {}", self.players.len(), self.name);
         for player in self.players.values() {
             let name = player.character.clone().unwrap_or_else(|| format!("{} (menu)", player.account));
             reply.push_str(&format!("\n{}\t{name}", player.id));
@@ -275,35 +530,25 @@ impl Server {
         self.send(from, &reply);
     }
 
-    fn news(&self, from: SocketAddr) {
-        let text = std::fs::read_to_string(&self.news).unwrap_or_default();
+    fn text_file(&self, from: SocketAddr, verb: &str, file: &str) {
+        let text = std::fs::read_to_string(self.path(file)).unwrap_or_default();
         let mut end = text.len().min(NEWS_MAX);
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        self.send(from, &format!("NEWS\n{}", &text[..end]));
+        self.send(from, &format!("{verb}\n{}", &text[..end]));
     }
 
     fn command(&mut self, line: &str) {
-        let (verb, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
-        match verb {
-            "kick" => {
-                let Ok(id) = rest.trim().parse::<u32>() else { return };
-                let Some(addr) = self.players.iter().find(|(_, p)| p.id == id).map(|(a, _)| *a) else {
-                    println!("joueur {id} introuvable");
-                    return;
-                };
-                self.send(addr, "KICKED");
-                self.kicked.insert(addr.ip(), Instant::now());
-                println!("expulsion du joueur {id}");
-                self.leave(addr);
+        let line = line.trim();
+        let (verb, rest) = (word(line, 0).to_string(), after_words(line, 1).to_string());
+        if verb == "list" {
+            for p in self.players.values() {
+                let role = self.role(&p.account).unwrap_or_default();
+                println!("{} {} {} {role}", p.id, p.account, p.character.as_deref().unwrap_or("(menu)"));
             }
-            "list" => {
-                for p in self.players.values() {
-                    println!("{} {} {}", p.id, p.account, p.character.as_deref().unwrap_or("(menu)"));
-                }
-            }
-            _ => {}
+        } else if !verb.is_empty() && !self.admin(None, &verb, &rest) {
+            println!("Commandes : list, kick <id> [raison], ban <id> [raison], unban <compte|ip>, wl [add|del <compte>], annonce <texte>");
         }
     }
 
@@ -321,7 +566,7 @@ impl Server {
             .values()
             .filter_map(|p| {
                 let name = p.character.as_ref()?;
-                Some(format!("{}\t{name}\t{:.2}\t{:.2}\t{:.2}", p.id, p.pos[0], p.pos[1], p.pos[2]))
+                Some(format!("{}\t{name}\t{:.1}\t{:.1}\t{:.1}", p.id, p.pos[0], p.pos[1], p.pos[2]))
             })
             .collect();
         self.broadcast(&format!("STATE {}", list.join(";")));
@@ -335,14 +580,24 @@ fn main() {
         std::process::exit(1);
     });
     socket.set_read_timeout(Some(Duration::from_millis(20))).expect("read timeout");
-    println!("Serveur RP sur {bind} ({MAX_PLAYERS} joueurs max). Ctrl+C pour arreter.");
-    let file = std::env::current_exe()
-        .map(|exe| exe.with_file_name("personnages.txt"))
-        .unwrap_or_else(|_| PathBuf::from("personnages.txt"));
-    let saved = load(&file);
-    println!("{} compte(s) charge(s) depuis {}", saved.len(), file.display());
-    let news = file.with_file_name("actualites.txt");
-    let mut server = Server { socket, players: HashMap::new(), next_id: 1, saved, file, news, kicked: HashMap::new() };
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = lines(&dir.join("serveur.ini"))
+        .iter()
+        .find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "name").map(|(_, v)| v.trim().to_string()))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Serveur RP".to_string());
+    println!("{name} sur {bind} ({MAX_PLAYERS} joueurs max). Ctrl+C pour arreter.");
+    let saved = load(&dir.join("personnages.txt"));
+    let tokens = lines(&dir.join("comptes.txt"))
+        .iter()
+        .map(|l| (word(l, 0).to_string(), word(l, 1).to_string()))
+        .collect();
+    println!("{} compte(s) charge(s) depuis {}", saved.len(), dir.display());
+    let mut server =
+        Server { socket, players: HashMap::new(), next_id: 1, saved, dir, name, tokens, kicked: HashMap::new() };
     let (commands, typed) = mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {

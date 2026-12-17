@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -10,11 +12,10 @@ use larp_ui::views::Painter;
 
 mod menu;
 
-pub const MAX_PLAYERS: usize = 4;
 const SEND_EVERY: Duration = Duration::from_millis(100);
 const HELLO_EVERY: Duration = Duration::from_secs(2);
 const SERVER_TIMEOUT: Duration = Duration::from_secs(5);
-const CHAT_KEEP: usize = 8;
+const CHAT_KEEP: usize = 10;
 const CHAT_SHOW_S: f32 = 10.0;
 const NAME_MAX: usize = 24;
 const INPUT_MAX: usize = 120;
@@ -31,6 +32,11 @@ const EDGE: Rgba = WHITE.with_alpha(26);
 const MUTED: Rgba = WHITE.with_alpha(140);
 const FAINT: Rgba = WHITE.with_alpha(77);
 const SHADOW: Rgba = Rgba::hex(0x000000).with_alpha(128);
+const ME: Rgba = Rgba::hex(0xC792EA);
+const DO: Rgba = Rgba::hex(0x7FD1B9);
+const MP: Rgba = Rgba::hex(0xF5C451);
+const RADIO: Rgba = Rgba::hex(0x6BD968);
+const DICE: Rgba = Rgba::hex(0x8AB4F8);
 
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_DEADCHAR: u32 = 0x0103;
@@ -48,6 +54,7 @@ const VK_T: usize = 0x54;
 struct Config {
     server: String,
     name: String,
+    id: String,
 }
 
 #[derive(Clone, Copy)]
@@ -100,12 +107,16 @@ struct ChatLine {
     name: Option<String>,
     text: String,
     at: Instant,
+    color: Rgba,
+    tinted: bool,
 }
 
 struct State {
     view: Option<View>,
     me: Option<u32>,
+    max: usize,
     full: bool,
+    denied: Option<String>,
     last_heard: Option<Instant>,
     remotes: Vec<Remote>,
     lines: VecDeque<ChatLine>,
@@ -122,7 +133,9 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State {
     view: None,
     me: None,
+    max: 0,
     full: false,
+    denied: None,
     last_heard: None,
     remotes: Vec::new(),
     lines: VecDeque::new(),
@@ -183,7 +196,18 @@ fn load_config() -> Option<Config> {
         name = Some(v);
     }
     let server = server.filter(|s| !s.is_empty())?;
-    Some(Config { server, name: clean_name(name.as_deref().unwrap_or("")) })
+    Some(Config { server, name: clean_name(name.as_deref().unwrap_or("")), id: identity() })
+}
+
+fn identity() -> String {
+    let file = std::env::current_exe().map(|exe| exe.with_file_name("rp-id.txt")).unwrap_or_default();
+    let saved = std::fs::read_to_string(&file).unwrap_or_default().trim().to_string();
+    if saved.len() >= 16 && saved.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return saved;
+    }
+    let id: String = (0..2).map(|_| format!("{:016x}", RandomState::new().build_hasher().finish())).collect();
+    let _ = std::fs::write(&file, &id);
+    id
 }
 
 pub fn active() -> bool {
@@ -214,7 +238,7 @@ fn set_screen(s: &mut State, screen: Screen) {
 }
 
 fn system_line(s: &mut State, text: String) {
-    push_line(s, ChatLine { name: None, text, at: Instant::now() });
+    push_line(s, ChatLine { name: None, text, at: Instant::now(), color: MUTED, tinted: false });
 }
 
 fn push_line(s: &mut State, line: ChatLine) {
@@ -283,7 +307,7 @@ fn run(config: &'static Config) {
             (s.me.is_some(), s.view.map(|v| v.pos), std::mem::take(&mut s.outbox))
         };
         if !welcomed && last_hello.is_none_or(|t| now - t >= HELLO_EVERY) {
-            let _ = socket.send(format!("HELLO {}", config.name).as_bytes());
+            let _ = socket.send(format!("HELLO {}\t{}", config.name, config.id).as_bytes());
             last_hello = Some(now);
         }
         if welcomed && now - last_pos >= SEND_EVERY {
@@ -315,8 +339,11 @@ fn receive(text: &str) {
         "WELCOME" => {
             s.last_heard = Some(now);
             if s.me.is_none() {
-                s.me = rest.parse().ok();
+                let mut parts = rest.split(' ');
+                s.me = parts.next().and_then(|v| v.parse().ok());
+                s.max = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 s.full = false;
+                s.denied = None;
                 set_screen(&mut s, Screen::Select);
                 system_line(&mut s, "Connecté au serveur".to_string());
             }
@@ -355,7 +382,13 @@ fn receive(text: &str) {
         "FULL" => {
             if !s.full {
                 s.full = true;
-                system_line(&mut s, format!("Serveur complet ({MAX_PLAYERS}/{MAX_PLAYERS})"));
+                system_line(&mut s, "Serveur complet".to_string());
+            }
+        }
+        "DENIED" => {
+            if s.denied.as_deref() != Some(rest) {
+                s.denied = Some(rest.to_string());
+                system_line(&mut s, format!("Connexion refusée : {rest}"));
             }
         }
         "STATE" => {
@@ -369,13 +402,26 @@ fn receive(text: &str) {
                     let name = parts.next()?.to_string();
                     let mut coord = || parts.next()?.parse::<f32>().ok();
                     let pos = [coord()?, coord()?, coord()?];
-                    (Some(id) != me).then_some(Remote { name, pos })
+                    (Some(id) != me).then_some(Remote { name: format!("[{id}] {name}"), pos })
                 })
                 .collect();
         }
-        "CHAT" => {
-            if let Some((name, message)) = rest.split_once('\t') {
-                push_line(&mut s, ChatLine { name: Some(name.to_string()), text: message.to_string(), at: now });
+        "LINE" => {
+            let mut parts = rest.splitn(3, '\t');
+            if let (Some(kind), Some(label), Some(text)) = (parts.next(), parts.next(), parts.next()) {
+                let (color, tinted) = match kind {
+                    "me" => (ME, true),
+                    "do" => (DO, true),
+                    "ooc" => (MUTED, false),
+                    "mp" => (MP, false),
+                    "radio" => (RADIO, false),
+                    "dice" => (DICE, true),
+                    "staff" => (DANGER, false),
+                    "say" => (ACCENT, false),
+                    _ => (MUTED, true),
+                };
+                let name = (!label.is_empty()).then(|| label.to_string());
+                push_line(&mut s, ChatLine { name, text: text.to_string(), at: now, color, tinted });
             }
         }
         "JOIN" => system_line(&mut s, format!("{rest} a rejoint la ville")),
@@ -567,7 +613,7 @@ fn status(p: &mut Painter, s: &State, w: f32, vh: f32) {
     let label_tok = token(1.05 * vh, true);
     let value_tok = token(1.8 * vh, true);
     let (value, color) = if s.screen == Screen::Playing {
-        (format!("{}/{MAX_PLAYERS}", s.remotes.len() + 1), WHITE)
+        (format!("{}/{}", s.remotes.len() + 1, s.max), WHITE)
     } else if s.full {
         ("COMPLET".to_string(), DANGER)
     } else {
@@ -610,9 +656,9 @@ fn chat(p: &mut Painter, s: &State, vh: f32) {
                 let name_w = p.measure(&label, name_tok, false);
                 let body = fit(p, &line.text, text_tok, width - name_w);
                 p.text(&label, x + shadow, base + shadow, name_tok, SHADOW, false);
-                p.text(&label, x, base, name_tok, ACCENT, false);
+                p.text(&label, x, base, name_tok, line.color, false);
                 p.text(&body, x + name_w + shadow, base + shadow, text_tok, SHADOW, false);
-                p.text(&body, x + name_w, base, text_tok, WHITE, false);
+                p.text(&body, x + name_w, base, text_tok, if line.tinted { line.color } else { WHITE }, false);
             }
             None => {
                 let body = fit(p, &format!("• {}", line.text), text_tok, width);
@@ -641,7 +687,7 @@ fn chat(p: &mut Painter, s: &State, vh: f32) {
     let base = mid + text_tok.size * 0.36;
     let room = x + width - 1.0 * vh - tx;
     let typed_w = if s.input.is_empty() {
-        p.text("Écrire un message…", tx, base, text_tok, FAINT, false);
+        p.text("Message, /me, /do, /ooc, /mp, /r, /dés…", tx, base, text_tok, FAINT, false);
         0.0
     } else {
         let mut shown = s.input.as_str();

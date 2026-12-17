@@ -1,0 +1,2 @@
+# Liste publique des serveurs Belvedere, une ligne par serveur : Nom|adresse:port
+# Pour ajouter ton serveur, ouvre une pull request sur ce fichier.
