@@ -12,8 +12,8 @@ cmd /c "cargo build -q --release -p larp -p rp-server 2>nul"
 if ($LASTEXITCODE) { throw "cargo build failed" }
 Pop-Location
 
-$exclude = @('logs', 'data', 'sauvegardes-backup', 'settings-backup', '.launcher-start.lock', 'game-dir.txt', 'kyzar.ini', 'options.ini', 'actualites.txt', '.gitattributes', '.gitignore', 'configure.cmd', 'launcher.cmd', 'series-s.cmd', 'series-x.cmd', 'ps5-pro.cmd', 'high-end-pc.cmd', 'BUILD.txt', 'README.txt', 'README.md', 'SHA256SUMS.txt', 'Belvedere.exe.bak')
-$binExclude = @('larp.exe.bak-trace', 'larp.exe.orig', 'rp.ini', 'env.ini')
+$exclude = @('logs', 'data', 'sauvegardes-backup', 'settings-backup', '.launcher-start.lock', 'game-dir.txt', 'kyzar.ini', 'options.ini', 'actualites.txt', '.gitattributes', '.gitignore', 'configure.cmd', 'launcher.cmd', 'series-s.cmd', 'series-x.cmd', 'ps5-pro.cmd', 'high-end-pc.cmd', 'BUILD.txt', 'README.txt', 'README.md', 'SHA256SUMS.txt', 'Belvedere.exe.bak', 'Belvedere.exe.old', 'rp-server.exe.bak', 'personnages.txt', 'comptes.txt', 'staff.txt', 'whitelist.txt', 'bans.txt', 'regles.txt', 'serveur.ini', 'serveur.log')
+$binExclude = @('larp.exe.bak-trace', 'larp.exe.orig', 'rp.ini', 'env.ini', 'larp.exe.bak', 'rp-id.txt')
 
 $dist = Join-Path $repo "dist"
 New-Item -ItemType Directory -Force $dist | Out-Null
