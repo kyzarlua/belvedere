@@ -378,6 +378,7 @@ dependencies = [
  "larp-pe",
  "larp-pipeline",
  "larp-recomp",
+ "larp-rp",
  "larp-shader",
  "larp-tracy",
  "memchr",
