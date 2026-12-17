@@ -1,13 +1,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
 const TOLERANCE_S: i64 = 120;
-const RUNNING_FOR: Duration = Duration::from_secs(3);
 
 static CLOCK: AtomicUsize = AtomicUsize::new(0);
 static PAUSED: AtomicUsize = AtomicUsize::new(0);
-static LAST_TICK: Mutex<(i32, Option<Instant>)> = Mutex::new((-1, None));
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -25,23 +21,6 @@ struct DateTime {
 pub fn bind(clock: usize, paused: usize) {
     PAUSED.store(paused, Ordering::Relaxed);
     CLOCK.store(clock, Ordering::Release);
-}
-
-pub fn in_world() -> bool {
-    let clock = CLOCK.load(Ordering::Acquire);
-    if clock == 0 {
-        return true;
-    }
-    let cur = unsafe { (clock as *const DateTime).read_unaligned() };
-    let paused = unsafe { (PAUSED.load(Ordering::Relaxed) as *const u8).read_volatile() } != 0;
-    let key = cur.hour * 3600 + cur.minute * 60 + cur.second;
-    let mut last = LAST_TICK.lock().unwrap_or_else(PoisonError::into_inner);
-    if last.0 == -1 {
-        *last = (key, None);
-    } else if key != last.0 {
-        *last = (key, Some(Instant::now()));
-    }
-    !paused && last.1.is_some_and(|t| t.elapsed() < RUNNING_FOR)
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {

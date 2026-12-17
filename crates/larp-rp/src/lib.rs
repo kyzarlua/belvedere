@@ -55,6 +55,7 @@ const VK_RIGHT: usize = 0x27;
 const VK_DOWN: usize = 0x28;
 const VK_DELETE: usize = 0x2E;
 const VK_T: usize = 0x54;
+const VK_F2: usize = 0x71;
 
 struct Config {
     server: String,
@@ -157,6 +158,7 @@ static STATE: Mutex<State> = Mutex::new(State {
 });
 static CHAT_OPEN: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static MENU_SHOWN: AtomicBool = AtomicBool::new(false);
 
 fn lock() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -239,7 +241,7 @@ pub fn takes_input() -> bool {
 }
 
 fn menu_open() -> bool {
-    MENU_OPEN.load(Ordering::Relaxed) && clock::in_world()
+    MENU_OPEN.load(Ordering::Relaxed) && MENU_SHOWN.load(Ordering::Relaxed)
 }
 
 fn set_screen(s: &mut State, screen: Screen) {
@@ -450,6 +452,10 @@ pub fn window_message(message: u32, wparam: usize, lparam: isize) -> bool {
         return false;
     }
     let keyboard = (WM_KEYDOWN..=WM_DEADCHAR).contains(&message);
+    if MENU_OPEN.load(Ordering::Relaxed) && !MENU_SHOWN.load(Ordering::Relaxed) && message == WM_KEYDOWN && wparam == VK_F2 {
+        MENU_SHOWN.store(true, Ordering::Relaxed);
+        return true;
+    }
     if menu_open() {
         if message == WM_KEYDOWN {
             menu::key_down(wparam, lparam);
@@ -632,6 +638,8 @@ fn status(p: &mut Painter, s: &State, w: f32, vh: f32) {
         (format!("{}/{}", s.remotes.len() + 1, s.max), WHITE)
     } else if s.full {
         ("COMPLET".to_string(), DANGER)
+    } else if MENU_OPEN.load(Ordering::Relaxed) {
+        ("F2 : personnage".to_string(), WHITE)
     } else {
         ("…".to_string(), MUTED)
     };
