@@ -12,7 +12,7 @@ cmd /c "cargo build -q --release -p larp -p rp-server 2>nul"
 if ($LASTEXITCODE) { throw "cargo build failed" }
 Pop-Location
 
-$exclude = @('logs', 'data', 'sauvegardes-backup', 'settings-backup', '.launcher-start.lock', 'game-dir.txt', 'kyzar.ini', 'options.ini', 'actualites.txt', '.gitattributes', '.gitignore', 'configure.cmd', 'launcher.cmd', 'series-s.cmd', 'series-x.cmd', 'ps5-pro.cmd', 'high-end-pc.cmd', 'BUILD.txt', 'README.txt', 'README.md', 'SHA256SUMS.txt')
+$exclude = @('logs', 'data', 'sauvegardes-backup', 'settings-backup', '.launcher-start.lock', 'game-dir.txt', 'kyzar.ini', 'options.ini', 'actualites.txt', '.gitattributes', '.gitignore', 'configure.cmd', 'launcher.cmd', 'series-s.cmd', 'series-x.cmd', 'ps5-pro.cmd', 'high-end-pc.cmd', 'BUILD.txt', 'README.txt', 'README.md', 'SHA256SUMS.txt', 'Belvedere.exe.bak')
 $binExclude = @('larp.exe.bak-trace', 'larp.exe.orig', 'rp.ini', 'env.ini')
 
 $dist = Join-Path $repo "dist"
@@ -22,27 +22,28 @@ Copy-Item (Join-Path $repo "target\release\larp.exe") (Join-Path $Universal "bin
 Copy-Item (Join-Path $repo "target\release\rp-server.exe") (Join-Path $Universal "rp-server.exe") -Force
 Set-Content (Join-Path $Universal "bin\version.json") "{`"version`": `"$Version`"}" -Encoding ascii
 
-$zip = Join-Path $dist "Belvedere-$Version-win64.zip"
+$launcher = Join-Path $dist "Belvedere.exe"
+Copy-Item (Join-Path $Universal "Belvedere.exe") $launcher -Force
+$zip = Join-Path $dist "belvedere-runtime-$Version.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force -Confirm:$false }
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::Open($zip, 'Create')
 try {
-    $files = Get-ChildItem $Universal -Force | Where-Object { $exclude -notcontains $_.Name } | ForEach-Object {
+    $files = Get-ChildItem $Universal -Force | Where-Object { $exclude -notcontains $_.Name -and $_.Name -ne 'Belvedere.exe' } | ForEach-Object {
         if ($_.PSIsContainer) { Get-ChildItem $_.FullName -Recurse -File -Force } else { $_ }
     }
     foreach ($file in $files) {
         $rel = $file.FullName.Substring("$Universal".Length + 1).Replace('\', '/')
         if ($rel -match '^bin/(.+)$' -and $binExclude -contains $Matches[1]) { continue }
         if ($rel -match '^(LICENSE|THIRD-PARTY)') { $rel = "licences/$rel" }
-        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, "Belvedere/$rel", 'Optimal')
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $rel, 'Optimal')
     }
-    [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $PSScriptRoot "release\LISEZ-MOI.txt"), "Belvedere/LISEZ-MOI.txt", 'Optimal')
 }
 finally { $archive.Dispose() }
 $sums = Join-Path $dist "SHA256SUMS.txt"
-"$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $(Split-Path $zip -Leaf)" | Set-Content $sums -Encoding ascii
+($launcher, $zip | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $(Split-Path $_ -Leaf)" }) | Set-Content $sums -Encoding ascii
 
 $ErrorActionPreference = 'Continue'
 git -C $repo tag $Version
 git -C $repo push -q origin $Version
-gh release create $Version $zip $sums --title "Belvedere $Version" --notes "## Installer`n`n1. Télécharge **Belvedere-$Version-win64.zip** ci-dessous (pas « Source code »).`n2. Clic droit sur le zip > Extraire tout.`n3. Ouvre le dossier ``Belvedere`` et lance **Belvedere.exe**.`n`n$Notes"
+gh release create $Version $launcher $zip $sums --title "Belvedere $Version" --notes "## Installer`n`n1. Télécharge **Belvedere.exe** ci-dessous (rien d'autre).`n2. Lance-le : au premier démarrage il installe le jeu tout seul, puis se met à jour à chaque nouvelle version.`n`n``belvedere-runtime-$Version.zip`` est téléchargé automatiquement par le launcher, inutile de le prendre.`n`n$Notes"

@@ -1,6 +1,6 @@
 # Belvedere RP
 
-**Pour jouer :** va dans [Releases](../../releases/latest), télécharge `Belvedere-vX.Y.Z-win64.zip` (pas « Source code »), extrais-le et lance `Belvedere\Belvedere.exe`.
+**Pour jouer :** va dans [Releases](../../releases/latest), télécharge `Belvedere.exe` et lance-le. Il installe le jeu tout seul au premier démarrage, puis se met à jour à chaque nouvelle version.
 
 Ce dépôt contient le code source (pour les développeurs). Le programme prêt à lancer se trouve uniquement dans les Releases.
 
@@ -18,7 +18,7 @@ An open-source Xbox Series (GDK) compatibility and translation runtime for Windo
 
 Fork de larp avec un mode RP multijoueur (jusqu'à 4 joueurs) : serveur `apps/rp-server`, pseudos au-dessus des joueurs, chat en jeu, création de personnage.
 
-- Télécharger : dernière archive `Belvedere-vX.Y.Z-win64.zip` dans les [Releases](../../releases), vérifier avec `SHA256SUMS.txt`.
+- Télécharger : `Belvedere.exe` dans les [Releases](../../releases) (vérifiable avec `SHA256SUMS.txt`).
 - Compiler : `cargo build --release -p larp -p rp-server`.
 - Publier une release : `tools\belvedere-release.ps1 -Version vX.Y.Z -Notes "..."` (nécessite `gh auth login`).
 
