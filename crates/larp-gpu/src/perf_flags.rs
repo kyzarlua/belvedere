@@ -191,7 +191,7 @@ pub(crate) fn opt_bufobj_dirty_upload() -> bool {
 #[inline]
 pub(crate) fn heap_pass_claim() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_default_off(
         &ON,
         "LARP_HEAP_PASS_CLAIM",
         "atomic heap-pass frame claim before HEAP_PICKS lock (#5664)",
@@ -251,7 +251,7 @@ pub(crate) fn store_provenance() -> bool {
 #[inline]
 pub(crate) fn deep_barriers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_on(
+    env_bool_default_off(
         &ON,
         "LARP_DEEP_BARRIERS",
         "narrowed Enhanced Barriers sync/access scopes (Loom C51/C67B)",
@@ -261,7 +261,7 @@ pub(crate) fn deep_barriers() -> bool {
 #[inline]
 pub(crate) fn copy_batch_barriers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_default_off(
         &ON,
         "LARP_COPY_BATCH_BARRIERS",
         "collapsed copy-after batch barriers (Loom C56)",
@@ -503,6 +503,9 @@ mod tests {
             ),
             ("LARP_HOST_OFFLOCK_PREP", super::host_offlock_prep),
             ("LARP_STORE_PROVENANCE", super::store_provenance),
+            ("LARP_HEAP_PASS_CLAIM", super::heap_pass_claim),
+            ("LARP_DEEP_BARRIERS", super::deep_barriers),
+            ("LARP_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
         ] {
             let raw = std::env::var_os(var);
             assert_eq!(enabled(), super::flag_on_default_off(raw.as_deref()), "{var}");

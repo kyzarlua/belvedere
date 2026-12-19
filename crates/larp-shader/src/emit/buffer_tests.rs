@@ -2814,3 +2814,240 @@ mod one_wave_lds_meeting_tests {
         assert_eq!(emitted_barriers(&native), 0);
     }
 }
+
+mod lane_loop_exit_tests {
+    use super::super::lower;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, structure};
+
+    const V_MOV_V3_S5: u32 = 0x7E06_0205;
+    const S_MOV_S5_ZERO: u32 = 0xBE85_0380;
+    const S_LOAD_DWORDX4_S8_S4: [u32; 2] = [0xF408_0202, 125 << 25];
+    const V_MOV_V2_S0: u32 = 0x7E04_0200;
+    const S_MOV_B32_S14_EXEC: u32 = 0xBE8E_037E;
+    const V_MOV_V5_ZERO: u32 = 0x7E0A_0280;
+    const V_CMP_LT_U32_VCC_V5_V0: u32 = 0x7D82_0105;
+    const S_AND_B32_EXEC_EXEC_VCC: u32 = 0x877E_6A7E;
+    const S_CBRANCH_EXECZ_PAST_THE_LOOP: u32 = 0xBF88_0002;
+    const V_ADD_V5_ONE: u32 = 0x4A0A_0A81;
+    const S_BRANCH_BACK_TO_THE_TEST: u32 = 0xBF82_FFFB;
+    const S_MOV_B32_EXEC_S14: u32 = 0xBEFE_030E;
+    const V_LSHL_V1_V3_BY_9: u32 = 0x3402_0689;
+    const V_LSHL_V4_V0_BY_2: u32 = 0x3408_0082;
+    const DS_WRITE_B32_V1_V2: [u32; 2] = [0xD834_0000, 0x0000_0201];
+    const DS_READ_B32_V0_V4: [u32; 2] = [0xD8D8_0000, 0x0000_0004];
+    const S_WAITCNT_LGKMCNT_0: u32 = 0xBF8C_C07F;
+    const BUFFER_STORE_DWORD_V0_S8: [u32; 2] = [0xE070_0000, 0x8002_0000];
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn program(body: &[u32]) -> NativeProgram {
+        let mut words = vec![V_MOV_V3_S5, S_MOV_S5_ZERO];
+        words.extend(S_LOAD_DWORDX4_S8_S4);
+        words.push(V_MOV_V2_S0);
+        words.extend(body);
+        words.extend(BUFFER_STORE_DWORD_V0_S8);
+        words.push(S_ENDPGM);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 7 | 1 << 15, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn jump_latched_loop() -> Vec<u32> {
+        vec![
+            S_MOV_B32_S14_EXEC,
+            V_MOV_V5_ZERO,
+            V_CMP_LT_U32_VCC_V5_V0,
+            S_AND_B32_EXEC_EXEC_VCC,
+            S_CBRANCH_EXECZ_PAST_THE_LOOP,
+            V_ADD_V5_ONE,
+            S_BRANCH_BACK_TO_THE_TEST,
+            S_MOV_B32_EXEC_S14,
+        ]
+    }
+
+    fn group_indexed_lds() -> Vec<u32> {
+        let mut body = vec![V_LSHL_V1_V3_BY_9, V_LSHL_V4_V0_BY_2];
+        body.extend(DS_WRITE_B32_V1_V2);
+        body.extend(DS_READ_B32_V0_V4);
+        body.push(S_WAITCNT_LGKMCNT_0);
+        body
+    }
+
+    fn block_with(p: &ir::Program, name: &str) -> usize {
+        p.blocks.iter().position(|b| b.insts.iter().any(|i| i.name() == name)).unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    fn rpo(p: &ir::Program) -> Vec<usize> {
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (n, b) in ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
+            rpo[b] = n;
+        }
+        rpo
+    }
+
+    #[test]
+    fn a_jump_latched_lane_loop_takes_its_limit_at_its_own_exit_test() {
+        let native = program(&jump_latched_loop());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let st = structure::structure(&p).expect("structure");
+        let (test, latch, out) = (block_with(&p, "s_cbranch_execz"), block_with(&p, "v_add_nc_u32"), block_with(&p, "buffer_store_dword"));
+        let rpo = rpo(&p);
+        let header = (0..p.blocks.len()).find(|&h| p.blocks[h].preds.contains(&latch) && rpo[h] <= rpo[latch]).expect("header");
+        let folds = lower::guard_exits(&st, &rpo, &[header]);
+        assert_eq!(folds.len(), 1, "{folds:?}");
+        let (&at, &(h, leave)) = folds.iter().next().expect("fold");
+        assert_eq!((at, h, leave), (test, header, out));
+    }
+
+    struct LaneLoop {
+        st: structure::Structured,
+        rpo: Vec<usize>,
+        header: usize,
+        test: usize,
+        latch: usize,
+        out: usize,
+    }
+
+    fn lane_loop() -> LaneLoop {
+        let native = program(&jump_latched_loop());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let st = structure::structure(&p).expect("structure");
+        let (test, latch, out) = (block_with(&p, "s_cbranch_execz"), block_with(&p, "v_add_nc_u32"), block_with(&p, "buffer_store_dword"));
+        let rpo: Vec<usize> = rpo(&p).into_iter().map(|n| if n == usize::MAX { n } else { 2 * n + 2 }).collect();
+        let header = (0..p.blocks.len()).find(|&h| p.blocks[h].preds.contains(&latch) && rpo[h] <= rpo[latch]).expect("header");
+        assert!(matches!(st.exits[latch], structure::LaneExit::Jump(t) if t == header));
+        LaneLoop { st, rpo, header, test, latch, out }
+    }
+
+    fn add_block(l: &mut LaneLoop, exit: structure::LaneExit, rpo: usize) -> usize {
+        l.st.exits.push(exit);
+        l.rpo.push(rpo);
+        l.st.exits.len() - 1
+    }
+
+    fn retarget(exit: &mut structure::LaneExit, from: usize, to: usize) {
+        match exit {
+            structure::LaneExit::Jump(t) if *t == from => *t = to,
+            structure::LaneExit::Branch { taken, not_taken, .. } => {
+                for t in [taken, not_taken] {
+                    if *t == from {
+                        *t = to;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn loop_with_a_body_block(second_exit: bool) -> (LaneLoop, usize) {
+        let mut l = lane_loop();
+        let structure::LaneExit::Branch { taken, not_taken, .. } = l.st.exits[l.test] else { panic!("test exit") };
+        let inside = if taken == l.out { not_taken } else { taken };
+        let exit = if second_exit {
+            structure::LaneExit::Branch { when: structure::Bool::TRUE, taken: inside, not_taken: l.out }
+        } else {
+            structure::LaneExit::Jump(inside)
+        };
+        let at = l.rpo[inside] - 1;
+        let body = add_block(&mut l, exit, at);
+        retarget(&mut l.st.exits[l.test], inside, body);
+        (l, body)
+    }
+
+    fn loop_with_a_new_header(bypass: bool) -> (LaneLoop, usize) {
+        let mut l = lane_loop();
+        let old = l.header;
+        let exit = if bypass {
+            structure::LaneExit::Branch { when: structure::Bool::TRUE, taken: old, not_taken: l.latch }
+        } else {
+            structure::LaneExit::Jump(old)
+        };
+        let at = l.rpo[old] - 1;
+        let header = add_block(&mut l, exit, at);
+        for b in (0..header).filter(|&b| b != l.latch && l.rpo[b] != usize::MAX) {
+            retarget(&mut l.st.exits[b], old, header);
+        }
+        l.st.exits[l.latch] = structure::LaneExit::Jump(header);
+        l.header = header;
+        (l, header)
+    }
+
+    #[test]
+    fn a_loop_with_a_second_exit_keeps_its_latch_guard() {
+        let (plain, _) = loop_with_a_body_block(false);
+        let folds = lower::guard_exits(&plain.st, &plain.rpo, &[plain.header]);
+        assert_eq!(folds.get(&plain.test), Some(&(plain.header, plain.out)), "{folds:?}");
+        let (two_exits, body) = loop_with_a_body_block(true);
+        assert!(matches!(two_exits.st.exits[two_exits.latch], structure::LaneExit::Jump(t) if t == two_exits.header));
+        assert!(matches!(two_exits.st.exits[body], structure::LaneExit::Branch { not_taken, .. } if not_taken == two_exits.out));
+        assert!(lower::guard_exits(&two_exits.st, &two_exits.rpo, &[two_exits.header]).is_empty());
+    }
+
+    #[test]
+    fn a_loop_whose_latch_is_reachable_around_its_test_keeps_its_latch_guard() {
+        let (through_test, _) = loop_with_a_new_header(false);
+        let folds = lower::guard_exits(&through_test.st, &through_test.rpo, &[through_test.header]);
+        assert_eq!(folds.get(&through_test.test), Some(&(through_test.header, through_test.out)), "{folds:?}");
+        let (around_test, header) = loop_with_a_new_header(true);
+        assert_ne!(header, around_test.test);
+        assert!(matches!(around_test.st.exits[around_test.latch], structure::LaneExit::Jump(t) if t == header));
+        assert!(lower::guard_exits(&around_test.st, &around_test.rpo, &[header]).is_empty());
+    }
+
+    #[test]
+    fn a_loop_latched_by_a_branch_keeps_its_latch_guard() {
+        let l = lane_loop();
+        let mut branch_latched = l.st.clone();
+        branch_latched.exits[l.latch] = structure::LaneExit::Branch { taken: l.header, not_taken: l.out, when: structure::Bool::TRUE };
+        assert!(lower::guard_exits(&branch_latched, &l.rpo, &[l.header]).is_empty());
+    }
+
+    #[test]
+    fn group_indexed_lds_addresses_are_found_and_thread_indexed_ones_are_not() {
+        let native = program(&group_indexed_lds());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let io = io::raise(&p, &native).expect("IO");
+        let derived = lower::group_derived(&p, &io);
+        let address = |name: &str| {
+            let inst = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name() == name).expect(name);
+            let crate::gfx10::Fields::Ds { addr: Some(crate::gfx10::Operand::Vector { reg, .. }), .. } = &inst.fields else {
+                panic!("{name} address")
+            };
+            inst.read(ir::Reg::V(*reg)).expect("address value")
+        };
+        assert!(derived.contains(&address("ds_write_b32")));
+        assert!(!derived.contains(&address("ds_read_b32")));
+    }
+
+    #[test]
+    fn the_blocks_after_a_lane_loop_are_behind_it_and_the_loop_is_not() {
+        let native = program(&jump_latched_loop());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let st = structure::structure(&p).expect("structure");
+        let after = lower::after_own_loops(&st).expect("after own loops");
+        let inside = lower::own_loop_blocks(&st).expect("own loop blocks");
+        assert!(after[block_with(&p, "buffer_store_dword")]);
+        assert!(!after[block_with(&p, "v_add_nc_u32")] && inside[block_with(&p, "v_add_nc_u32")]);
+        assert!(!after[0]);
+    }
+}
